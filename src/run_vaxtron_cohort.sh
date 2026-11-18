@@ -445,6 +445,9 @@ fetch_emx2_csv() {
   local repo_file="${EMX2_REPO_ROOT}/${rel_path}"
   local tmp_file="${out_file}.tmp"
   local refs=("$MOLGENIS_EMX2_REF" "main" "master")
+  if [[ "$MOLGENIS_EMX2_REF" =~ ^[[:xdigit:]]{40}$ ]]; then
+    refs=("$MOLGENIS_EMX2_REF")
+  fi
   local seen="|"
   local ref
   for ref in "${refs[@]}"; do
@@ -485,6 +488,9 @@ sync_emx2_shared_model_dir() {
   fi
 
   local refs=("$MOLGENIS_EMX2_REF" "main" "master")
+  if [[ "$MOLGENIS_EMX2_REF" =~ ^[[:xdigit:]]{40}$ ]]; then
+    refs=("$MOLGENIS_EMX2_REF")
+  fi
   local seen="|"
   local ref=""
   local tmp_json="${EMX2_CACHE_DIR}/shared_models_index.json.tmp"

@@ -5,6 +5,8 @@ import re
 import subprocess
 from pathlib import Path
 
+import pytest
+
 
 PIN = "1cb350abd1538e0f6d1b0bfea575ea9ad4f85cae"
 REPO = "molgenis/molgenis-emx2"
@@ -167,3 +169,19 @@ def test_unpinned_master_fallback_is_preserved(tmp_path):
         f"{API_BASE}?ref=master",
     ]
     assert fetches == [MODEL_PATH]
+
+
+@pytest.fixture(
+    params=("run_cluster_cohort.sh", "run_vaxtron_cohort.sh"),
+    ids=("nibbler", "vaxtron"),
+    autouse=True,
+)
+def _select_runner_for_tests(request, monkeypatch):
+    """Exercise each existing regression against both shell runners."""
+    wrapper = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / request.param
+    )
+    assert wrapper.is_file()
+    monkeypatch.setitem(globals(), "WRAPPER", wrapper)
