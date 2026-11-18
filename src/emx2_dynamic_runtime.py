@@ -28,6 +28,13 @@ COHORT_RUNTIME_TABLES: Tuple[str, ...] = (
     "Documentation",
 )
 
+# Include Collections in ontology fetching and preflight only.
+# Do not alter the extraction/model-file table selection.
+COHORT_DEPENDENCY_TABLES: Tuple[str, ...] = (
+    *COHORT_RUNTIME_TABLES,
+    "Collections",
+)
+
 COHORT_TASK_TEMPLATE_TARGETS: Dict[str, Dict[str, str]] = {
     "task_overview": {
         "internal_identifiers[]": "Internal identifiers",
@@ -815,7 +822,7 @@ def main() -> None:
     if args.cmd == "required-paths":
         for rel_path in required_fetch_paths(
             args.profile,
-            tables=tables,
+            tables=COHORT_DEPENDENCY_TABLES,
             local_root=args.local_root,
             fallback_schema_csv=args.fallback_schema_csv,
         ):
