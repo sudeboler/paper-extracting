@@ -376,6 +376,116 @@ def _project_row_to_columns(row: Dict[str, Any], columns: List[str]) -> Dict[str
     return projected
 
 
+
+def _expand_collection_composite_refs(
+    collection_rows: List[Dict[str, Any]],
+    *,
+    collection_columns: List[str],
+    contact_rows: List[Dict[str, Any]],
+    organisation_rows: List[Dict[str, Any]],
+    registry: Dict[str, Any],
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Export local composite-key references with aligned key columns."""
+    targets = {"Contacts": contact_rows, "Organisations": organisation_rows}
+    collection_fields = registry["tables"]["Collections"]["fields"]
+    specs = {}
+
+    for reference in ("contact point", "publisher", "creator"):
+        meta = collection_fields.get(reference, {})
+        target = meta.get("ref_table")
+        if (reference not in collection_columns or target not in targets
+                or meta.get("column_type") not in ("ref", "ref_array")):
+            continue
+
+        keys = [
+            name for name, field in registry["tables"][target]["fields"].items()
+            if str(field.get("key") or "").strip().lower()
+            not in ("", "0", "false", "no")
+        ]
+        if len(keys) > 1:
+            specs[reference] = (target, keys, meta["column_type"] == "ref_array")
+
+    columns = [
+        expanded
+        for column in collection_columns
+        for expanded in (
+            [f"{column}.{key}" for key in specs[column][1]]
+            if column in specs else [column]
+        )
+    ]
+
+    def normalise(value: Any) -> str:
+        return " ".join(str(value or "").split()).casefold()
+
+    result = []
+    for collection in collection_rows:
+        output = dict(collection)
+        resource = str(collection.get("id") or collection.get("resource") or "").strip()
+
+        for reference, (target, keys, is_array) in specs.items():
+            raw = collection.get(reference)
+            tokens = _parse_array_items_loose(raw) if is_array else [raw]
+            matches = []
+            seen = set()
+
+            for item in tokens:
+                token = _clean_ref_token(item)
+                if not token:
+                    continue
+
+                candidates = set()
+                for record in targets[target]:
+                    if str(record.get("resource") or "").strip() != resource:
+                        continue
+
+                    key_values = tuple(
+                        str(record.get(key) or "").strip() for key in keys
+                    )
+                    if not all(key_values):
+                        continue
+
+                    aliases = (
+                        (
+                            legacy_types._build_contact_display_name(record),
+                            f"{record.get('first name') or ''} {record.get('last name') or ''}",
+                        )
+                        if target == "Contacts"
+                        else (record.get("id"), record.get("name"))
+                    )
+
+                    if normalise(token) in {
+                        normalise(alias) for alias in aliases if alias
+                    }:
+                        candidates.add(key_values)
+
+                if len(candidates) != 1:
+                    logging.getLogger(__name__).warning(
+                        "Unresolved or ambiguous %s reference %r for Collection %r",
+                        reference, token, resource,
+                    )
+                    continue
+
+                match = next(iter(candidates))
+                if match not in seen:
+                    seen.add(match)
+                    matches.append(match)
+                if not is_array:
+                    break
+
+            for position, key in enumerate(keys):
+                values = [match[position] for match in matches]
+                output[f"{reference}.{key}"] = (
+                    _csv_join(values) if is_array
+                    else (values[0] if values else "")
+                )
+
+            output.pop(reference, None)
+
+        result.append(output)
+
+    return result, columns
+
+
 def _project_resource_as_collection(
     resource_row: Dict[str, Any],
     collection_columns: List[str],
@@ -1846,6 +1956,13 @@ def cli() -> None:
     }
     collections_columns = _registry_import_columns(dynamic_registry, "Collections")
     if collections_columns:
+        collection_rows, collections_columns = _expand_collection_composite_refs(
+            collection_rows,
+            collection_columns=collections_columns,
+            contact_rows=contact_rows,
+            organisation_rows=organisation_extension_rows,
+            registry=dynamic_registry,
+        )
         frames["Collections"] = pd.DataFrame(collection_rows, columns=collections_columns)
     for table_name, rows in dynamic_table_rows.items():
         if table_name == "Collections":
