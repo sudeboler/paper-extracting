@@ -325,6 +325,58 @@ def _task_cfg_json_map(task_cfg: Dict[str, Any], key: str) -> Dict[str, str]:
     return {str(k): str(v) for k, v in parsed.items()}
 
 
+def _find_duplicate_emx2_keys(workbook_path: str, registry: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Report repeated complete EMX2 primary keys without changing any workbook data."""
+    from openpyxl import load_workbook
+
+    issues: List[Dict[str, Any]] = []
+    wb = load_workbook(workbook_path, read_only=True, data_only=True)
+    try:
+        for table_name in ("Publications", "Organisations", "Collection events"):
+            if table_name not in wb.sheetnames:
+                continue
+            fields = registry.get("tables", {}).get(table_name, {}).get("fields", {})
+            keys = [name for name, metadata in fields.items()
+                    if str(metadata.get("key") or "").strip() == "1"]
+            if not keys:
+                continue
+
+            row_iter = wb[table_name].iter_rows(values_only=True)
+            headers = next(row_iter, ())
+            if not all(name in headers for name in keys):
+                continue
+            positions = [headers.index(name) for name in keys]
+            seen: Dict[Tuple[str, ...], int] = {}
+
+            for row_number, values in enumerate(row_iter, start=2):
+                key_values = tuple(
+                    str(values[pos]).strip() if values[pos] is not None else ""
+                    for pos in positions
+                )
+                if not all(key_values):
+                    continue
+                if key_values in seen:
+                    first_row = seen[key_values]
+                    key_data = dict(zip(keys, key_values))
+                    issues.append({
+                        "severity": "warning",
+                        "kind": "duplicate_emx2_key",
+                        "table": table_name,
+                        "rows": [first_row, row_number],
+                        "key": key_data,
+                        "message": (
+                            f"{table_name} rows {first_row} and {row_number} "
+                            f"have the same EMX2 primary key: {key_data}. "
+                            "Review both records; no automatic merge was performed."
+                        ),
+                    })
+                else:
+                    seen[key_values] = row_number
+    finally:
+        wb.close()
+    return issues
+
+
 def _registry_table_columns(registry: Dict[str, Any] | None, table_name: str) -> List[str]:
     fields = ((registry or {}).get("tables", {}).get(table_name, {}) or {}).get("fields", {}) or {}
     return [str(column_name) for column_name in fields.keys()]
@@ -2039,6 +2091,25 @@ def cli() -> None:
                 log.warning("Could not normalize workbook datatypes with schema %s: %s", schema_xlsx, e)
         else:
             log.warning("No schema workbook found; skipping datatype normalization.")
+
+    # Report repeated primary keys on the final, normalized workbook. Never modify
+    # imported records or choose between conflicting source statements automatically.
+    if dynamic_registry:
+        try:
+            duplicate_key_issues = _find_duplicate_emx2_keys(args.output, dynamic_registry)
+            run_issues.extend(duplicate_key_issues)
+            if duplicate_key_issues:
+                log.warning(
+                    "Found %d repeated EMX2 primary key(s); see pipeline issues report.",
+                    len(duplicate_key_issues),
+                )
+        except (OSError, ValueError, TypeError, KeyError, ImportError) as exc:
+            log.warning("Could not check EMX2 primary-key uniqueness: %s", exc)
+            run_issues.append({
+                "severity": "warning",
+                "kind": "emx2_key_audit_failed",
+                "message": f"EMX2 primary-key audit failed: {exc}",
+            })
 
     # Audit the final workbook after EMX2 datatype normalization.
     # An audit failure must not prevent other diagnostics from being saved.
