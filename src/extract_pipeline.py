@@ -26,7 +26,7 @@ except ImportError:
 log = logging.getLogger(__name__)
 
 BASE_SYSTEM_EXTRACT_MSG = (
-    "You are `Qwen`. Extract structured data as JSON only. "
+    "Extract structured data as JSON only. "
     "Do not output markdown fences or explanations."
 )
 OCR_FALLBACK_MIN_CHARS = 3000
@@ -41,6 +41,21 @@ OCR_COMPARE_DIFF_MAX_LINES = 120000
 REFERENCE_SECTION_HEADER_RE = re.compile(
     r"(?im)^\s*(?:\d{1,2}(?:\.\d+)?\s*)?"
     r"(?:references?|bibliography|works\s+cited|literature\s+cited|reference\s+list)\s*:?\s*$"
+)
+
+
+# Some journals place resource metadata after the bibliography. Match only
+# standalone section headings, not words occurring inside citation entries.
+POST_REFERENCE_SECTION_HEADER_RE = re.compile(
+    r"(?im)^[^\S\r\n]*(?:\d{1,2}(?:\.\d+)*\.?[ \t]+)?"
+    r"(?:acknowledg(?:e)?ments?|author contributions?|funding(?: statement| information)?|"
+    r"financial support|declarations?|competing interests?|conflicts? of interest|"
+    r"disclosures?|ethics(?: approval(?: and consent to participate)?| statement)?|"
+    r"consent (?:to participate|for publication)|"
+    r"(?:data|code|materials)(?: and (?:code|materials))? availability(?: statement)?|"
+    r"availability of data and materials|additional information|"
+    r"supplementary (?:information|materials?|data)|appendix(?: [A-Z0-9]+)?)"
+    r"[ \t]*:?[ \t]*$"
 )
 
 
@@ -160,8 +175,22 @@ def _strip_references_section(text: str, *, pdf_path: str = "") -> str:
     if len(kept) < max(1000, int(0.2 * n_chars)):
         return content
 
+    # Keep the entire suffix from the first recognized post-reference heading.
+    # Do not try to interpret or rewrite the scientific content in that suffix.
+    reference_header = REFERENCE_SECTION_HEADER_RE.match(content, cutoff)
+    if reference_header is not None:
+        post_heading = POST_REFERENCE_SECTION_HEADER_RE.search(
+            content, reference_header.end()
+        )
+        if post_heading is not None:
+            # Require reference evidence in the block actually being removed,
+            # rather than in the subsequent metadata sections.
+            if not _looks_like_reference_tail(content[cutoff:post_heading.start()]):
+                return content
+            kept += "\n\n" + content[post_heading.start():]
+
     log.info(
-        "STRIP_REFERENCES=1: stripped trailing references for %s (%d -> %d chars).",
+        "STRIP_REFERENCES=1: stripped bibliography for %s (%d -> %d chars).",
         pdf_path or "<unknown>",
         len(content),
         len(kept),
@@ -1016,8 +1045,10 @@ def _merge_json_results(acc: Dict[str, Any], cur: Dict[str, Any]) -> Dict[str, A
     """
     Merge JSON results.
     - Keep explicit nulls so schema stays complete across passes/papers.
-    - Never overwrite an existing non-null value with null.
+    - Never overwrite an existing populated value with an empty value.
     - Lists are concatenated then deduped (case-insensitive for strings).
+    - Keep the existing last-write policy for populated scalar/dict conflicts,
+      but record both values for review instead of silently overwriting.
     """
     if not acc:
         return dict(cur)
@@ -1036,6 +1067,11 @@ def _merge_json_results(acc: Dict[str, Any], cur: Dict[str, Any]) -> Dict[str, A
             continue
 
         existing = acc[k]
+        if _has_payload_value(existing) and not _has_payload_value(v):
+            continue
+        if not _has_payload_value(existing) and _has_payload_value(v):
+            acc[k] = v
+            continue
 
         if isinstance(existing, list) and isinstance(v, list):
             combined = existing + v
@@ -1051,7 +1087,15 @@ def _merge_json_results(acc: Dict[str, Any], cur: Dict[str, Any]) -> Dict[str, A
                     deduped.append(item)
             acc[k] = deduped
         else:
-            # last write wins for scalars/dicts
+            # Preserve the established selection policy, but expose disagreement.
+            if _has_payload_value(existing) and _has_payload_value(v) and (
+                type(existing) is not type(v) or existing != v
+            ):
+                log.warning(
+                    "Chunk merge conflict: %s",
+                    json.dumps({"field": k, "previous": existing, "incoming": v,
+                                "policy": "last_populated_value"}, ensure_ascii=False),
+                )
             acc[k] = v
 
     return acc

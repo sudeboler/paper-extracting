@@ -1547,12 +1547,18 @@ def postprocess_section_results_dynamic(
     per_section_results: Dict[str, Dict[str, Any]],
     _paper_text: str,
     registry: Dict[str, Any],
-) -> None:
+) -> List[Dict[str, Any]]:
+    """Apply supported health-catalogue defaults and report actual additions.
+
+    This is not a general evaluator of EMX2 default expressions. Values already
+    present in model output are not evidence of source extraction.
+    """
     paper_text = str(_paper_text or "")
+    findings: List[Dict[str, Any]] = []
 
     access = per_section_results.get("task_access_conditions")
     if isinstance(access, dict):
-        meta = _lookup_field_meta(registry, "Resources", "access rights")
+        meta = _lookup_field_meta(registry, "Collections", "access rights")
         if meta and not access.get("access_rights"):
             request_pat = r"available (?:upon|on) request|upon reasonable request|made available on request"
             if re.search(request_pat, paper_text, flags=re.IGNORECASE):
@@ -1560,52 +1566,66 @@ def postprocess_section_results_dynamic(
                 if restricted:
                     access["access_rights"] = restricted
 
-    health_context = _is_health_context(per_section_results)
-    if not health_context:
-        return
+    if not _is_health_context(per_section_results):
+        return findings
+
+    def apply(item: Dict[str, Any], table: str, field: str, task_key: str,
+              row_index: int | None = None) -> None:
+        meta = _lookup_field_meta(registry, table, field) or {}
+        defaults = _extract_default_names(meta)
+        if not defaults:
+            return
+        allowed = set(meta.get("allowed_values") or [])
+        if not all(value in allowed for value in defaults):
+            findings.append({
+                "severity": "warning", "kind": "unverified_schema_default",
+                "table": table, "column": field, "source_row_index": row_index,
+                "values": defaults,
+                "message": "Registry default not confirmed by allowed values; not applied.",
+            })
+            return
+        if meta.get("column_type") == "ontology_array":
+            current = _as_list_str(item.get(task_key))
+            existing = {value.casefold() for value in current}
+            added = [value for value in defaults if value.casefold() not in existing]
+            if not added:
+                return
+            item[task_key] = current + added
+        elif meta.get("column_type") == "ontology" and len(defaults) == 1:
+            # Never override a populated access classification.
+            if _as_list_str(item.get(task_key)):
+                return
+            added = defaults
+            item[task_key] = added[0]
+        else:
+            return
+        findings.append({
+            "severity": "info", "kind": "schema_default_applied",
+            "table": table, "column": field, "source_row_index": row_index,
+            "record_name": item.get("name"), "values": added,
+            "message": "Added from the runtime registry, not extracted from the paper.",
+        })
 
     info = per_section_results.get("task_information")
     if isinstance(info, dict):
-        theme_meta = _lookup_field_meta(registry, "Resources", "theme")
-        law_meta = _lookup_field_meta(registry, "Resources", "applicable legislation")
-        if theme_meta and not info.get("theme"):
-            defaults = _extract_default_names(theme_meta)
-            if defaults:
-                info["theme"] = defaults
-        if law_meta:
-            defaults = _extract_default_names(law_meta)
-            if defaults:
-                current = _as_list_str(info.get("applicable_legislation"))
-                merged = current + [x for x in defaults if x not in current]
-                info["applicable_legislation"] = merged
+        apply(info, "Collections", "theme", "theme")
+        apply(info, "Collections", "applicable legislation", "applicable_legislation")
+    if isinstance(access, dict):
+        apply(access, "Collections", "access rights", "access_rights")
 
-    subpops = (per_section_results.get("task_subpopulations") or {}).get("subpopulations") or []
-    sub_theme_meta = _lookup_field_meta(registry, "Subpopulations", "theme")
-    sub_law_meta = _lookup_field_meta(registry, "Subpopulations", "applicable legislation")
-    sub_theme_defaults = _extract_default_names(sub_theme_meta or {})
-    sub_law_defaults = _extract_default_names(sub_law_meta or {})
-    for item in subpops:
-        if not isinstance(item, dict):
-            continue
-        if sub_theme_defaults and not item.get("theme"):
-            item["theme"] = list(sub_theme_defaults)
-        if sub_law_defaults:
-            current = _as_list_str(item.get("applicable_legislation"))
-            item["applicable_legislation"] = current + [x for x in sub_law_defaults if x not in current]
+    for section, list_key, table in (
+        ("task_subpopulations", "subpopulations", "Subpopulations"),
+        ("task_collection_events", "collection_events", "Collection events"),
+    ):
+        items = (per_section_results.get(section) or {}).get(list_key) or []
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            apply(item, table, "theme", "theme", index)
+            apply(item, table, "applicable legislation", "applicable_legislation", index)
+            apply(item, table, "access rights", "access_rights", index)
 
-    events = (per_section_results.get("task_collection_events") or {}).get("collection_events") or []
-    ev_theme_meta = _lookup_field_meta(registry, "Collection events", "theme")
-    ev_law_meta = _lookup_field_meta(registry, "Collection events", "applicable legislation")
-    ev_theme_defaults = _extract_default_names(ev_theme_meta or {})
-    ev_law_defaults = _extract_default_names(ev_law_meta or {})
-    for item in events:
-        if not isinstance(item, dict):
-            continue
-        if ev_theme_defaults and not item.get("theme"):
-            item["theme"] = list(ev_theme_defaults)
-        if ev_law_defaults:
-            current = _as_list_str(item.get("applicable_legislation"))
-            item["applicable_legislation"] = current + [x for x in ev_law_defaults if x not in current]
+    return findings
 
 
 def main() -> None:

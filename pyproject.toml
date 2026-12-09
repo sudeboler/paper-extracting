@@ -30,6 +30,7 @@ pdf-extract = "main_cohort:cli"
 [tool.setuptools]
 py-modules = [
   "cohort_dynamic_prompts",
+  "cohort_narrative_policy",
   "cohort_prompt_schema_updater",
   "cohort_runtime_utils",
   "emx2_dynamic_runtime",

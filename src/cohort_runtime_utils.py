@@ -415,12 +415,37 @@ def _dedupe_subpopulation_items(items: List[Dict[str, Any]]) -> List[Dict[str, A
 def _select_subpopulation_detail(
     seed_item: Dict[str, Any],
     detail_items: List[Dict[str, Any]],
+    *,
+    strict_identity: bool = False,
 ) -> Dict[str, Any] | None:
     if not detail_items:
         return None
 
     seed_name = str(seed_item.get("name") or "").strip().lower()
     seed_pid = str(seed_item.get("pid") or "").strip().lower()
+    if strict_identity:
+        # Never enrich a known subgroup with a different or ambiguous subgroup.
+        # A matching explicit PID is stronger evidence than a label. If either
+        # PID is missing, require an exact label match, not a substring.
+        matches = []
+        for item in detail_items:
+            name = str(item.get("name") or "").strip().lower()
+            pid = str(item.get("pid") or "").strip().lower()
+            if seed_pid and pid:
+                match = seed_pid == pid
+            else:
+                match = bool(seed_name and name == seed_name)
+            if match and item not in matches:
+                matches.append(item)
+        if len(matches) == 1:
+            return matches[0]
+        logging.getLogger(__name__).warning(
+            "Subpopulation detail not merged: %s",
+            json.dumps({"seed": seed_item, "candidates": detail_items,
+                        "reason": "ambiguous_identity" if matches else "no_matching_identity"},
+                       ensure_ascii=False),
+        )
+        return None
     if seed_pid:
         for item in detail_items:
             if str(item.get("pid") or "").strip().lower() == seed_pid:
@@ -610,7 +635,11 @@ def _extract_subpopulations_two_stage(
         if not isinstance(detail_items, list):
             detail_items = []
         detail_items = [x for x in detail_items if isinstance(x, dict)]
-        chosen = _select_subpopulation_detail(seed_item, detail_items)
+        chosen = _select_subpopulation_detail(
+            seed_item, detail_items,
+            strict_identity=os.getenv("COHORT_STRICT_EMX2_IMPORT", "0").strip().lower()
+            in {"1", "true", "yes", "on"},
+        )
         merged_item = _merge_subpopulation_item(seed_item, chosen)
         traces: List[Dict[str, Any]] = []
         if isolated_trace_client and hasattr(detail_client, "pop_response_traces"):
@@ -1063,6 +1092,8 @@ def _repair_contact_point_from_people(result: Dict[str, Any]) -> None:
 def _postprocess_section_results(
     per_section_results: Dict[str, Dict[str, Any]],
     _paper_text: str,
+    *,
+    apply_legacy_catalogue_defaults: bool = True,
 ) -> None:
     paper_text = _normalize_ws(_paper_text)
 
@@ -1184,7 +1215,7 @@ def _postprocess_section_results(
     # PASS H default: Data Governance Act for health resources
     # ------------------------------------------------------------------
     if isinstance(info, dict):
-        if health_context and not _as_list_str(info.get("theme")):
+        if apply_legacy_catalogue_defaults and health_context and not _as_list_str(info.get("theme")):
             info["theme"] = ["Health"]
 
         # Remove common article-editorial text that is not resource provenance.
@@ -1193,7 +1224,7 @@ def _postprocess_section_results(
             info["provenance_statement"] = None
 
         laws = _as_list_str(info.get("applicable_legislation"))
-        if health_context and "data governance act" not in [x.lower() for x in laws]:
+        if apply_legacy_catalogue_defaults and health_context and "data governance act" not in [x.lower() for x in laws]:
             info["applicable_legislation"] = _dedupe_keep_order(laws + ["Data Governance Act"])
 
         # If name mirrors article title and does not look like a resource label, drop it.
@@ -1211,8 +1242,8 @@ def _postprocess_section_results(
             ):
                 overview["name"] = None
 
-    # Keep legislation policy consistent in list sheets when context is health.
-    if health_context:
+    # In dynamic mode the registry supplies these defaults instead.
+    if apply_legacy_catalogue_defaults and health_context:
         for item in (per_section_results.get("task_subpopulations", {}) or {}).get("subpopulations", []) or []:
             if isinstance(item, dict):
                 laws = _as_list_str(item.get("applicable_legislation"))

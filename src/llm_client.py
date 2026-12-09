@@ -81,6 +81,8 @@ class OpenAICompatibleClient:
             {
                 "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "model": str(data.get("model") or self.model),
+                "requested_model": self.model,
+                "server_reported_model": str(data.get("model") or ""),
                 "finish_reason": finish_reason or "",
                 "content_len": len(content or ""),
                 "reasoning_len": len(reasoning_content or ""),
@@ -184,6 +186,8 @@ class OpenAICompatibleClient:
                     raise RuntimeError(f"No choices in response: {data}")
                 msg = choices[0].get("message") or {}
                 finish_reason = str(choices[0].get("finish_reason") or "")
+                log.info("LLM response model: requested=%r server_reported=%r finish=%r",
+                         self.model, data.get("model"), finish_reason)
                 reasoning = str(msg.get("reasoning_content") or "")
                 content = msg.get("content", "")
                 if isinstance(content, list):

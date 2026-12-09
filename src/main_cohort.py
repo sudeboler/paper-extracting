@@ -15,6 +15,7 @@ import pandas as pd
 from cohort_narrative_policy import (
     append_narrative_guidance,
     audit_final_narrative_workbook,
+    format_narrative_frames,
 )
 from llm_client import OpenAICompatibleClient
 from extract_pipeline import load_pdf_text, build_context_prefix_messages
@@ -332,10 +333,10 @@ def _find_duplicate_emx2_keys(workbook_path: str, registry: Dict[str, Any]) -> L
     issues: List[Dict[str, Any]] = []
     wb = load_workbook(workbook_path, read_only=True, data_only=True)
     try:
-        for table_name in ("Publications", "Organisations", "Collection events"):
+        for table_name, table_meta in registry.get("tables", {}).items():
             if table_name not in wb.sheetnames:
                 continue
-            fields = registry.get("tables", {}).get(table_name, {}).get("fields", {})
+            fields = table_meta.get("fields", {})
             keys = [name for name, metadata in fields.items()
                     if str(metadata.get("key") or "").strip() == "1"]
             if not keys:
@@ -359,7 +360,7 @@ def _find_duplicate_emx2_keys(workbook_path: str, registry: Dict[str, Any]) -> L
                     first_row = seen[key_values]
                     key_data = dict(zip(keys, key_values))
                     issues.append({
-                        "severity": "warning",
+                        "severity": "error",
                         "kind": "duplicate_emx2_key",
                         "table": table_name,
                         "rows": [first_row, row_number],
@@ -375,6 +376,231 @@ def _find_duplicate_emx2_keys(workbook_path: str, registry: Dict[str, Any]) -> L
     finally:
         wb.close()
     return issues
+
+
+
+def _find_emx2_import_contract_issues(
+    workbook_path: str, registry: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Read-only staging checks beyond the existing duplicate-key audit.
+
+    Check primary key group 1, literal required fields, the registry's known
+    HRICore conditions, and populated local references in the exported workbook.
+    Other key groups and arbitrary schema expressions are not evaluated here.
+    """
+    from openpyxl import load_workbook
+
+    tables = registry.get("tables", {})
+    if not tables:
+        raise ValueError("Missing EMX2 table definitions")
+    issues: List[Dict[str, Any]] = []
+
+    def value(v: Any) -> str:
+        return "" if v is None else str(v).strip()
+
+    def keys(table: str) -> List[str]:
+        return [name for name, meta in tables.get(table, {}).get("fields", {}).items()
+                if str(meta.get("key") or "").strip() == "1"]
+
+    def report(kind: str, table: str, message: str, **details: Any) -> None:
+        issues.append({"severity": "error", "kind": kind, "table": table,
+                       "message": message, **details})
+
+    def ancestors(table: str) -> List[str]:
+        lineage = [table]
+        while tables.get(lineage[-1], {}).get("extends"):
+            parent = tables[lineage[-1]]["extends"]
+            if parent in lineage or parent not in tables:
+                raise ValueError(f"Invalid EMX2 inheritance for {table}: {parent}")
+            lineage.append(parent)
+        return lineage
+
+    def csv_items(v: Any) -> List[str]:
+        if not value(v):
+            return []
+        # Do not discard empty components or split terms on semicolons.
+        return [item.strip() for item in next(csv.reader([str(v)], strict=True))]
+
+    records: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
+    headers_by_table: Dict[str, Tuple[Any, ...]] = {}
+    wb = load_workbook(workbook_path, read_only=True, data_only=True)
+    try:
+        for table in wb.sheetnames:
+            rows = wb[table].iter_rows(values_only=True)
+            headers = next(rows, ())
+            headers_by_table[table] = headers
+            records[table] = [(n, dict(zip(headers, row)))
+                              for n, row in enumerate(rows, start=2)
+                              if any(value(v) for v in row)]
+    finally:
+        wb.close()
+
+    if not any(records.values()):
+        report("empty_emx2_export", "", "No populated records to validate.")
+
+    # Include descendants in their parent's reference/key space (Collections
+    # inherits Resources; Organisations inherits Agents in this profile).
+    indices: Dict[str, Dict[Tuple[str, ...], Tuple[str, int, Dict[str, Any]]]] = {}
+    for table, rows in records.items():
+        if not rows:
+            continue
+        primary = keys(table)
+        if not primary:
+            report("emx2_key_coverage_missing", table,
+                   "Populated worksheet has no registry-defined primary key group 1.")
+            continue
+        missing = [k for k in primary if k not in headers_by_table[table]]
+        if missing:
+            report("emx2_key_columns_missing", table, "Primary key columns missing.", columns=missing)
+            continue
+        for number, row in rows:
+            absent = [k for k in primary if not value(row.get(k))]
+            if absent:
+                report("incomplete_emx2_key", table, "Populated record has incomplete primary key.",
+                       row=number, columns=absent)
+                continue
+            for ancestor in ancestors(table):
+                ancestor_keys = keys(ancestor)
+                identity = tuple(value(row.get(k)) for k in ancestor_keys)
+                if not identity or not all(identity):
+                    continue
+                index = indices.setdefault(ancestor, {})
+                previous = index.get(identity)
+                if previous is not None and previous[0] != table:
+                    report("duplicate_emx2_inherited_key", table,
+                           f"Primary key also occurs in {previous[0]} row {previous[1]} in shared {ancestor} key space.",
+                           row=number, key=dict(zip(ancestor_keys, identity)))
+                elif previous is None:
+                    index[identity] = (table, number, row)
+
+    for table, rows in records.items():
+        fields = tables.get(table, {}).get("fields", {})
+        if not fields or not rows:
+            continue
+        for number, row in rows:
+            resource_id = value(row.get("id")) if "Resources" in ancestors(table) else value(row.get("resource"))
+            resource = indices.get("Resources", {}).get((resource_id,))
+            for field, meta in fields.items():
+                required = str(meta.get("required") or "").strip()
+                mandatory = required.lower() == "true"
+                if required and required.lower() not in {"true", "false"}:
+                    condition = re.fullmatch(r"if\((hricore|resource\?\.hricore) === true\) 'This field is mandatory for HRICore compatibility'", required)
+                    if condition is None:
+                        report("emx2_required_condition_unverified", table,
+                               "Required-field expression is not supported by this validator.", row=number, column=field)
+                    else:
+                        owner = row if condition.group(1) == "hricore" else (resource[2] if resource else {})
+                        mandatory = value(owner.get("hricore")).lower() == "true"
+
+                target = meta.get("ref_table")
+                datatype = meta.get("column_type")
+                local = datatype in {"ref", "ref_array"} and not meta.get("ref_schema") and bool(target)
+                target_keys = keys(target) if local else []
+                components = [f"{field}.{k}" for k in target_keys]
+                expanded = len(target_keys) > 1 and any(c in headers_by_table[table] for c in components)
+                raw = value(row.get(field))
+                if table == "Collections" and field in {"contact point", "publisher", "creator"} and len(target_keys) > 1:
+                    missing_components = [c for c in components if c not in headers_by_table[table]]
+                    if missing_components or field in headers_by_table[table]:
+                        report("invalid_emx2_composite_headers", table, "Expected expanded reference columns without the original reference column.",
+                               row=number, column=field, columns=missing_components)
+                if expanded:
+                    populated = any(value(row.get(c)) for c in components)
+                else:
+                    populated = bool(raw)
+                if mandatory and field not in keys(table) and not populated:
+                    report("missing_emx2_required_value", table, "Required field is empty.", row=number, column=field)
+                if not local or not populated:
+                    continue
+                if not target_keys:
+                    report("emx2_reference_coverage_missing", table, "Local target key definition is unavailable.", row=number, column=field)
+                    continue
+                if expanded:
+                    if datatype == "ref_array":
+                        parts = [csv_items(row.get(c)) for c in components]
+                    else:
+                        parts = [[value(row.get(c))] for c in components]
+                    if len({len(part) for part in parts}) != 1 or any(not part or not all(part) for part in parts):
+                        report("invalid_emx2_composite_reference", table, "Composite reference components are incomplete or misaligned.", row=number, column=field)
+                        continue
+                    identities = list(zip(*parts))
+                elif len(target_keys) == 1:
+                    identities = [(item,) for item in (csv_items(raw) if datatype == "ref_array" else [raw])]
+                elif len(target_keys) == 2 and "resource" in target_keys and resource_id:
+                    identities = [tuple(resource_id if k == "resource" else item for k in target_keys)
+                                  for item in (csv_items(raw) if datatype == "ref_array" else [raw])]
+                else:
+                    report("emx2_reference_coverage_missing", table, "Unsupported local composite reference representation.", row=number, column=field)
+                    continue
+                for identity in identities:
+                    if not all(identity) or identity not in indices.get(target, {}):
+                        report("unresolved_emx2_local_reference", table, "Local reference does not resolve in the exported workbook.",
+                               row=number, column=field, target=target, key=dict(zip(target_keys, identity)))
+                    elif "resource" in target_keys and identity[target_keys.index("resource")] != resource_id:
+                        report("cross_resource_emx2_reference", table, "Resource-scoped reference points to another resource.", row=number, column=field)
+    return issues
+
+
+def _reconcile_compatible_emx2_rows(
+    rows: List[Dict[str, Any]],
+    *,
+    table_name: str,
+    registry: Dict[str, Any],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Coalesce equal primary keys only when no populated field disagrees.
+
+    Never combine conflicting scalar values or union extracted arrays: those
+    decisions require source-level review. Do not infer identity from labels.
+    """
+    fields = registry.get("tables", {}).get(table_name, {}).get("fields", {})
+    keys = [name for name, metadata in fields.items()
+            if str(metadata.get("key") or "").strip() == "1"]
+    if not keys:
+        return rows, []
+
+    def blank(value: Any) -> bool:
+        # Do not mistake 0 or False for missing data.
+        return (value is None or (isinstance(value, str) and not value.strip())
+                or (isinstance(value, float) and value != value))
+
+    reconciled: List[Dict[str, Any]] = []
+    first_positions: Dict[Tuple[str, ...], Tuple[int, int]] = {}
+    merged: List[Dict[str, Any]] = []
+    for number, row in enumerate(rows, start=2):
+        identity = tuple(
+            "" if blank(row.get(key)) else str(row[key]).strip()
+            for key in keys
+        )
+        if not all(identity) or identity not in first_positions:
+            if all(identity):
+                first_positions[identity] = (len(reconciled), number)
+            reconciled.append(dict(row))
+            continue
+
+        position, original_number = first_positions[identity]
+        kept = reconciled[position]
+        disagreements = [
+            field for field in set(kept) | set(row)
+            if not blank(kept.get(field)) and not blank(row.get(field))
+            and kept[field] != row[field]
+        ]
+        if disagreements:
+            reconciled.append(dict(row))  # Keep both for the post-write import gate.
+            continue
+
+        for field, value in row.items():
+            if blank(kept.get(field)) and not blank(value):
+                kept[field] = value
+        merged.append({
+            "severity": "info", "kind": "compatible_emx2_key_merge",
+            "table": table_name,
+            "source_rows_before_reconciliation": [original_number, number],
+            "key": dict(zip(keys, identity)),
+            "message": "Merged compatible rows with the same EMX2 primary key; "
+                       "source row numbers are from before reconciliation. "
+                       "No conflicting populated values or arrays were altered.",
+        })
+    return reconciled, merged
 
 
 def _registry_table_columns(registry: Dict[str, Any] | None, table_name: str) -> List[str]:
@@ -436,8 +662,9 @@ def _expand_collection_composite_refs(
     contact_rows: List[Dict[str, Any]],
     organisation_rows: List[Dict[str, Any]],
     registry: Dict[str, Any],
+    issues: List[Dict[str, Any]] | None = None,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Export local composite-key references with aligned key columns."""
+    """Export aligned local composite references and report omitted tokens."""
     targets = {"Contacts": contact_rows, "Organisations": organisation_rows}
     collection_fields = registry["tables"]["Collections"]["fields"]
     specs = {}
@@ -515,6 +742,19 @@ def _expand_collection_composite_refs(
                         "Unresolved or ambiguous %s reference %r for Collection %r",
                         reference, token, resource,
                     )
+                    if issues is not None:
+                        issues.append({
+                            "severity": "warning",
+                            "kind": "unresolved_collection_composite_reference",
+                            "table": "Collections",
+                            "resource": resource,
+                            "column": reference,
+                            "target_table": target,
+                            "original_reference": token,
+                            "reason": "ambiguous" if candidates else "no_complete_same_resource_match",
+                            "candidate_keys": [dict(zip(keys, key)) for key in sorted(candidates)],
+                            "message": "Reference omitted from export; review the extracted value and target records.",
+                        })
                     continue
 
                 match = next(iter(candidates))
@@ -1305,6 +1545,11 @@ def cli() -> None:
         selected_passes.extend(["D1", "D2"])
 
     dynamic_runtime_enabled = _env_flag("COHORT_DYNAMIC_EMX2_RUNTIME", "1")
+    strict_import = _env_flag("COHORT_STRICT_EMX2_IMPORT", "0")
+    if strict_import and not dynamic_runtime_enabled:
+        raise SystemExit("Strict EMX2 import validation requires the dynamic runtime.")
+    if strict_import and not re.fullmatch(r"[0-9a-fA-F]{40}", os.environ.get("MOLGENIS_EMX2_REF", "").strip()):
+        raise SystemExit("Strict EMX2 import validation requires a pinned 40-character revision.")
     dynamic_prompt_generation_enabled = _env_flag("COHORT_DYNAMIC_PROMPTS", "1")
     cfg_path = os.environ.get("PDF_EXTRACT_CONFIG", "config.cohort.toml")
     prompts_path = (os.environ.get("PDF_EXTRACT_PROMPTS") or "").strip() or None
@@ -1328,6 +1573,8 @@ def cli() -> None:
                 fallback_schema_csv=os.environ.get("EMX2_RUNTIME_SCHEMA_CSV"),
                 cache_dir=os.environ.get("EMX2_CACHE_DIR"),
             )
+            if strict_import and not dynamic_registry.get("tables"):
+                raise ValueError("Empty EMX2 registry")
             if dynamic_prompt_generation_enabled:
                 replace_task_sections(cfg, build_dynamic_task_sections(dynamic_registry))
             dynamic_prompt_summary = apply_dynamic_constraints_to_config(cfg, dynamic_registry)
@@ -1339,6 +1586,8 @@ def cli() -> None:
                 "on" if dynamic_prompt_generation_enabled else "off",
             )
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, json.JSONDecodeError) as e:
+            if strict_import:
+                raise SystemExit(f"Strict EMX2 runtime initialization failed: {e}") from e
             dynamic_runtime_enabled = False
             dynamic_registry = None
             dynamic_prompt_summary = {}
@@ -1543,9 +1792,17 @@ def cli() -> None:
                 per_section_results.get("task_collection_events_enrichment"),
             )
 
-        _postprocess_section_results(per_section_results, paper_text)
-        if dynamic_runtime_enabled and dynamic_registry is not None:
-            postprocess_section_results_dynamic(per_section_results, paper_text, dynamic_registry)
+        use_dynamic_defaults = dynamic_runtime_enabled and dynamic_registry is not None
+        _postprocess_section_results(
+            per_section_results, paper_text,
+            apply_legacy_catalogue_defaults=not use_dynamic_defaults,
+        )
+        if use_dynamic_defaults:
+            default_findings = postprocess_section_results_dynamic(
+                per_section_results, paper_text, dynamic_registry,
+            )
+            run_issues.extend({**finding, "paper": label, "pdf_path": pdf_path}
+                              for finding in default_findings)
 
         # keep old flat resource row for diagnostics/order stability if needed
         flat_resource_row, flat_columns = _build_resource_row(
@@ -1785,6 +2042,22 @@ def cli() -> None:
             consent_raw = item.get("statement_of_consent_personal_data")
             if consent_raw is None:
                 consent_raw = item.get("statement of consent personal data")
+            raw_affiliation = item.get("organisation")
+            local_affiliation = _resolve_local_organisation_ref(raw_affiliation, org_ref_map)
+            if str(raw_affiliation or "").strip() and not local_affiliation:
+                run_issues.append({
+                    "severity": "warning",
+                    "kind": "unresolved_contact_organisation_reference",
+                    "table": "Contacts",
+                    "resource": resource_ref,
+                    "column": "organisation",
+                    "first_name": _serialize_value(item.get("first_name")),
+                    "last_name": _serialize_value(item.get("last_name")),
+                    "original_reference": _serialize_value(raw_affiliation),
+                    "paper": label,
+                    "pdf_path": pdf_path,
+                    "message": "No unambiguous local contributor ID; affiliation omitted from reference column for review.",
+                })
             row = _blank_row(COHORT_SHEETS["Contacts"])
             row.update({
                 "resource": resource_ref,
@@ -1795,7 +2068,7 @@ def cli() -> None:
                 "prefix": _serialize_value(item.get("prefix")),
                 "initials": _serialize_value(item.get("initials")),
                 "title": _serialize_value(item.get("title")),
-                "organisation": _resolve_local_organisation_ref(item.get("organisation"), org_ref_map),
+                "organisation": local_affiliation,
                 "email": _serialize_value(item.get("email")),
                 "orcid": _serialize_value(item.get("orcid")),
                 "homepage": _serialize_value(item.get("homepage")),
@@ -2014,6 +2287,7 @@ def cli() -> None:
             contact_rows=contact_rows,
             organisation_rows=organisation_extension_rows,
             registry=dynamic_registry,
+            issues=run_issues,
         )
         frames["Collections"] = pd.DataFrame(collection_rows, columns=collections_columns)
     for table_name, rows in dynamic_table_rows.items():
@@ -2024,6 +2298,28 @@ def cli() -> None:
             continue
         frames[table_name] = pd.DataFrame(rows, columns=columns)
 
+    # Schema-key reconciliation is deliberately conservative. Preserve all
+    # accepted workbooks unchanged when there are no compatible duplicates.
+    if dynamic_registry:
+        for table_name, frame in frames.items():
+            if frame.empty:
+                continue
+            original_rows = frame.to_dict(orient="records")
+            reconciled, merged = _reconcile_compatible_emx2_rows(
+                original_rows, table_name=table_name, registry=dynamic_registry,
+            )
+            if merged:
+                run_issues.extend(merged)
+                frames[table_name] = pd.DataFrame(reconciled, columns=frame.columns)
+                log.info("Reconciled %d compatible primary-key duplicate(s) in %s", len(merged), table_name)
+
+    # Apply presentation-only formatting after reconciliation, never to keys,
+    # identifiers, ontology labels or other non-narrative fields. The final
+    # workbook audit remains independent and non-mutating.
+    if dynamic_runtime_enabled and dynamic_registry:
+        narrative_changes = format_narrative_frames(dynamic_registry, frames)
+        run_issues.extend(narrative_changes)
+        log.info("Applied %d conservative narrative cell-start correction(s).", len(narrative_changes))
 
     with pd.ExcelWriter(args.output, engine=excel_engine) as writer:
         for sheet_name, frame in frames.items():
@@ -2032,6 +2328,7 @@ def cli() -> None:
 
             frame.to_excel(writer, sheet_name=sheet_name, index=False)
 
+    strict_normalization_failed = False
     if dynamic_runtime_enabled and dynamic_registry:
         try:
             dynamic_ontology_llm_fallback = _env_flag("DYNAMIC_ONTOLOGY_LLM_FALLBACK", "1")
@@ -2058,19 +2355,24 @@ def cli() -> None:
             )
         except (OSError, ValueError, TypeError, KeyError, RuntimeError, json.JSONDecodeError) as e:
             log.warning("Could not normalize workbook with dynamic EMX2 runtime: %s", e)
-            schema_xlsx = _resolve_schema_xlsx(args.schema_xlsx)
-            if schema_xlsx:
-                try:
-                    ref_organisations_csv = _resolve_ref_organisations_csv()
-                    fix_workbook(
-                        input_path=args.output,
-                        schema_path=schema_xlsx,
-                        output_path=args.output,
-                        ref_organisations_csv=ref_organisations_csv,
-                    )
-                    log.info("Fell back to legacy schema-based datatype normalization using %s", schema_xlsx)
-                except (OSError, ValueError, TypeError, RuntimeError) as inner_e:
-                    log.warning("Legacy fallback normalization also failed with schema %s: %s", schema_xlsx, inner_e)
+            if strict_import:
+                strict_normalization_failed = True
+                run_issues.append({"severity": "error", "kind": "strict_emx2_normalization_failed",
+                                   "message": f"Dynamic normalization failed; no legacy fallback: {e}"})
+            else:
+                schema_xlsx = _resolve_schema_xlsx(args.schema_xlsx)
+                if schema_xlsx:
+                    try:
+                        ref_organisations_csv = _resolve_ref_organisations_csv()
+                        fix_workbook(
+                            input_path=args.output,
+                            schema_path=schema_xlsx,
+                            output_path=args.output,
+                            ref_organisations_csv=ref_organisations_csv,
+                        )
+                        log.info("Fell back to legacy schema-based datatype normalization using %s", schema_xlsx)
+                    except (OSError, ValueError, TypeError, RuntimeError) as inner_e:
+                        log.warning("Legacy fallback normalization also failed with schema %s: %s", schema_xlsx, inner_e)
     else:
         schema_xlsx = _resolve_schema_xlsx(args.schema_xlsx)
         if schema_xlsx:
@@ -2092,21 +2394,29 @@ def cli() -> None:
         else:
             log.warning("No schema workbook found; skipping datatype normalization.")
 
-    # Report repeated primary keys on the final, normalized workbook. Never modify
-    # imported records or choose between conflicting source statements automatically.
+    # Report unresolved duplicate primary keys on the final normalized workbook.
+    # Never choose between conflicting source statements automatically.
+    duplicate_key_issues: List[Dict[str, Any]] = []
+    duplicate_key_audit_failed = False
     if dynamic_registry:
         try:
             duplicate_key_issues = _find_duplicate_emx2_keys(args.output, dynamic_registry)
             run_issues.extend(duplicate_key_issues)
+            if strict_import:
+                contract_issues = _find_emx2_import_contract_issues(args.output, dynamic_registry)
+                duplicate_key_issues.extend(contract_issues)
+                run_issues.extend(contract_issues)
             if duplicate_key_issues:
-                log.warning(
-                    "Found %d repeated EMX2 primary key(s); see pipeline issues report.",
+                log.error(
+                    "Workbook contains %d unresolved EMX2 import-contract issue(s) "
+                    "and is NOT import-ready; see pipeline issues report.",
                     len(duplicate_key_issues),
                 )
-        except (OSError, ValueError, TypeError, KeyError, ImportError) as exc:
-            log.warning("Could not check EMX2 primary-key uniqueness: %s", exc)
+        except Exception as exc:
+            duplicate_key_audit_failed = True
+            log.exception("EMX2 primary-key validation failed; workbook import readiness is unknown: %s", exc)
             run_issues.append({
-                "severity": "warning",
+                "severity": "error",
                 "kind": "emx2_key_audit_failed",
                 "message": f"EMX2 primary-key audit failed: {exc}",
             })
@@ -2189,6 +2499,22 @@ def cli() -> None:
     except (OSError, TypeError, ValueError) as e:
         log.warning(
             "Could not write issues report %s: %s", issue_file, e
+        )
+        if strict_import:
+            raise SystemExit(f"Strict EMX2 validation could not save issue report: {issue_file}") from e
+
+    if strict_normalization_failed:
+        raise SystemExit(f"Strict EMX2 normalization failed. Candidate is NOT import-ready: {args.output}. Review {issue_file}")
+    if duplicate_key_audit_failed:
+        raise SystemExit(
+            f"EMX2 primary-key validation failed; import readiness is unknown. "
+            f"Review the original candidate and issue report: {issue_file}"
+        )
+    if duplicate_key_issues:
+        raise SystemExit(
+            f"Workbook is NOT import-ready: {len(duplicate_key_issues)} "
+            f"unresolved EMX2 import-contract issue(s). Original candidate: {args.output}. "
+            f"Review the original records and issue report: {issue_file}"
         )
 
     log.info("Done. Cohort workbook written to %s", args.output)

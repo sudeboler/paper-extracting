@@ -126,6 +126,79 @@ def eligible_narrative_fields(
     return eligible
 
 
+# Only ordinary narrative openings are eligible for automatic formatting.
+# An unfamiliar lowercase word may be a gene symbol, abbreviation, proper
+# name or other case-sensitive source term. Leave it to the independent audit.
+_SAFE_CELL_START_WORDS = frozenset({
+    "a", "an", "the", "all", "each", "every", "both", "these", "those",
+    "this", "patients", "participants", "adults", "children", "individuals",
+    "infants", "people", "persons", "women", "men", "subjects",
+    "observational", "prospective", "retrospective", "longitudinal",
+    "cross-sectional", "population-based", "randomized", "randomised",
+    "diagnosed", "recruited", "enrolled", "included", "excluded",
+    "shifted", "valid", "without", "with", "eligible", "ineligible",
+    "data", "measurements", "samples", "questionnaires", "information",
+})
+
+
+def format_narrative_cell_start(value: Any) -> Any:
+    """Change only the first ASCII letter of a recognized narrative opening.
+
+    Do not change internal sentence boundaries: abbreviations, citation
+    markers and scientific expressions can make them ambiguous. The audit
+    continues to report those candidates. No whitespace or other characters
+    are changed, and unknown openings are preserved verbatim.
+    """
+    if not isinstance(value, str):
+        return value
+    match = re.match(r"^\s*([a-z]+(?:-[a-z]+)?)\s+(?=[A-Za-z0-9])", value)
+    if not match or match.group(1) not in _SAFE_CELL_START_WORDS:
+        return value
+    position = match.start(1)
+    return value[:position] + value[position].upper() + value[position + 1:]
+
+
+def format_narrative_frames(
+    registry: dict[str, Any] | None,
+    frames: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Format eligible text cells in place and record every actual change.
+
+    Run after key reconciliation so formatting cannot conceal a conflict.
+    Row numbers refer to the pre-export frames (header is Excel row 1).
+    """
+    changes = []
+    for sheet_name, allowed_columns in eligible_narrative_fields(registry).items():
+        frame = frames.get(sheet_name)
+        if frame is None or frame.empty:
+            continue
+        for column in sorted(allowed_columns.intersection(frame.columns)):
+            metadata = registry["tables"][sheet_name]["fields"][column]
+            if str(metadata.get("key") or "").strip():
+                continue  # Never format a key, even if a future schema makes it text.
+            column_index = frame.columns.get_loc(column)
+            if not isinstance(column_index, int):
+                continue  # Ambiguous headers are not safe to edit.
+            for row_index, value in enumerate(frame[column]):
+                if not isinstance(value, str):
+                    continue
+                formatted = format_narrative_cell_start(value)
+                if formatted == value:
+                    continue
+                frame.iat[row_index, column_index] = formatted
+                changes.append({
+                    "severity": "info",
+                    "kind": "narrative_capitalization_applied",
+                    "sheet": sheet_name,
+                    "excel_row": row_index + 2,
+                    "column": column,
+                    "original": value,
+                    "formatted": formatted,
+                    "policy": "conservative_cell_start",
+                })
+    return changes
+
+
 def audit_narrative_capitalization(
     registry: dict[str, Any] | None,
     frames: dict[str, Any],
@@ -290,6 +363,6 @@ def audit_final_narrative_workbook(
         "findings": findings,
         "interpretation": (
             "Findings are review candidates, not confirmed errors. "
-            "No capitalization changes were applied."
+            "No capitalization changes were applied by this audit."
         ),
     }

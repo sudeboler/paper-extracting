@@ -372,6 +372,9 @@ Rules:
     - n_female: explicit female count for that row only.
     - n_male: explicit male count for that row only.
   Important:
+    - Read both subgroup rows AND subgroup columns in participant-characteristics tables. Match each count to its exact subgroup and denominator.
+    - If a cell reports an integer count followed by a percentage (e.g., 23 (46%)), extract the integer count, not the percentage; ignore significance superscripts.
+    - Read all explicitly reported sex counts, across all subgroup columns and continued table pages. Keep subgroup totals and breakdowns from the same population; do not substitute a smaller complete-case/model-specific N.
     - Do NOT calculate totals from percentages.
     - Do NOT infer female/male counts from total.
     - Do NOT invent an age group.
@@ -437,9 +440,9 @@ Rules:
   - "Non public"
   Rules:
   - Do NOT copy study-level access statements into a subgroup row unless the paper explicitly applies them to that subgroup or to all subgroup data.
-  - "Open access" ONLY if explicitly public.
-  - "Restricted access" ONLY if explicitly controlled/restricted (including "available on request").
-  - Otherwise default "Non public".
+  - Follow the pinned Access rights ontology: "Non public" for data established to contain personal data; "Open access" for explicitly public data and when the source establishes no personal data, as required by the ontology. Do not infer the absence of personal data from silence or the article licence.
+  - "Restricted access" for explicitly controlled/restricted subgroup data (including available on request) when the personal-data rule does not establish "Non public".
+  - Otherwise default "Non public" as catalogue policy, not source evidence.
   - IMPORTANT: article license text (e.g., "Open access article", CC-BY) is NOT evidence for dataset access_rights.
 - applicable_legislation (required; STRICT list)
   Allowed values (exact strings only):
@@ -566,9 +569,12 @@ Rules:
 --------------------------------------------------
 number_of_participants
 --------------------------------------------------
-- Only if the paper explicitly gives the N for THIS event/wave.
-- Do NOT reuse total cohort size.
-- Else null.
+- Extract the explicitly supported number of participants sampled in THIS collection event/wave.
+- Distinguish the full cohort, participants in each wave, measurement-specific eligible samples, complete cases and final analytical samples.
+- Use the overall cohort N for an event only when the source explicitly links that population to the event (for example, the initial measurement phase of the recruited cohort).
+- A count for participants with a specific measurement available, or for an analysis spanning several waves, is not the count of an entire collection event.
+- Preserve the reported time window for a partially completed or ongoing wave; do not imply a final wave total.
+- If the event-specific count is ambiguous or unavailable, return null.
 
 --------------------------------------------------
 areas_of_information (STRICT UI top-level categories)
@@ -673,9 +679,9 @@ Allowed values (exact strings only):
 - "Non public"
 
 Rules:
-- "Open access" ONLY if data are explicitly publicly available.
-- "Restricted access" ONLY if explicitly stated controlled/restricted.
-- Otherwise default "Non public".
+- Follow the pinned Access rights ontology: "Non public" for data established to contain personal data; "Open access" for explicitly public data and when the source establishes no personal data, as required by the ontology. Do not infer the absence of personal data from silence or the article licence.
+- "Restricted access" for explicitly controlled/restricted event data when the personal-data rule does not establish "Non public".
+- Otherwise default "Non public" as catalogue policy, not source evidence.
 - IMPORTANT: article-level "Open access" publication status is NOT evidence that event-level data are open.
 
 --------------------------------------------------
@@ -719,6 +725,9 @@ Return ONLY valid JSON matching the template. No extra text. Ensure all quotes a
 Extract ONLY RESOURCE-LEVEL population information (the overall cohort/registry population).
 Do NOT extract subpopulations/arms/strata here (those belong to PASS C).
 Do NOT extract collection waves/visits (those belong to PASS D).
+- In follow-up or secondary analysis papers, distinguish eligibility and exclusions for recruitment into the underlying resource from exclusions for a particular analysis, measurement, complete-case sample or follow-up subset.
+- Apply that distinction to both checkbox categories and free-text inclusion/exclusion criteria. Do not copy analysis-specific exclusions into resource-level fields.
+- A count of participants in an analytical sample is not the resource total. Use the explicitly identified overall resource population, otherwise null.
 
 GLOBAL RULES
 - No placeholders ("Unknown", "N/A", "Not specified").
@@ -733,7 +742,7 @@ number_of_participants
 Definition: total number of individuals for which data is collected (resource-level).
 Rules:
 - Use ONLY if the paper explicitly states a total cohort/registry N (e.g., "N=...", "included ... participants").
-- Do NOT reuse event-level N (baseline visit N, follow-up N).
+- Do NOT reuse event-level N (baseline visit N, follow-up N) unless the source explicitly identifies that count as the overall resource population.
 - If multiple totals exist (e.g., different timepoints), pick ONLY the one explicitly described as the overall cohort size;
   otherwise return null.
 
@@ -1191,8 +1200,9 @@ publications (table; Publications)
 --------------------------------------------------
 - Output one row per publication ABOUT this resource only if explicitly indicated.
 - If no explicit publications are provided -> [].
-- If the current paper itself is a cohort/profile/protocol/methods publication describing this resource
-  and the header provides DOI + title, include one publication row for this paper.
+- Include the current paper once if it explicitly describes or uses the resource and the publication header provides its DOI and title, including follow-up and secondary-analysis papers.
+- Match DOI and title from the same publication. A table caption, figure caption, section heading or supplementary-file title is not the article title.
+- Do not mark a follow-up or secondary-analysis publication as a design publication merely because it uses cohort data.
 
 Fields:
 - doi (REQUIRED):
@@ -1220,6 +1230,7 @@ funding_statement / citation_requirements / acknowledgements / provenance_statem
 - Fill ONLY if explicitly stated.
 - Prefer verbatim or near-verbatim text.
 - Do NOT summarise or paraphrase.
+- Inspect explicit Funding and Acknowledgements sections wherever they occur in the paper. Keep resource funding distinct from funding for an individual author or the present analysis; do not claim the latter funded the underlying resource without evidence.
 - citation_requirements: fill ONLY when the paper explicitly states requirements for citing/acknowledging RESOURCE DATA reuse.
   Do NOT use generic "To cite this article" text as data citation requirements.
 
@@ -1354,11 +1365,9 @@ Allowed values (exact strings only):
 - "Non public"
 
 Rules:
-- "Open access" ONLY if explicitly stated data are publicly accessible without restrictions.
-- "Restricted access" ONLY if explicitly stated access requires approval/application/DAC/contract.
-- "Non public" ONLY if explicitly stated as not publicly accessible or closed.
-- Statements like "data available on/upon request" or "available from corresponding author on reasonable request"
-  count as "Restricted access".
+- Follow the pinned EMX2 Access rights ontology: "Non public" must be used when the source establishes that the resource contains personal data; "Open access" applies to explicitly public data and when the source establishes that it contains no personal data, in accordance with the ontology's definition. Do not infer the absence of personal data from silence or from the article's licence.
+- "Restricted access" applies to explicitly restricted data access (approval/application/DAC/contract or reasonable request) when the ontology's personal-data rule does not establish "Non public". Explicitly closed/non-public data also use "Non public".
+- Retain explicit access conditions in the description, even when the ontology requires "Non public". Closed/non-public data must not be relabelled as open.
 - If not explicitly stated -> null.
 NOTE: The UI may default to non-public, but extraction must not default; only extract explicit statements.
 - IMPORTANT: publication status text (e.g., "Open access article", CC-BY license for the paper) is NOT evidence
@@ -1715,6 +1724,8 @@ RULES
 - Exclude acknowledgement-only collaborator lists unless explicitly tied to contributor roles.
 - Do NOT treat author affiliation lists as organisations_involved unless the text explicitly links
   those organisations to resource governance/management/sponsorship/coordination.
+- Inspect resource-specific funding, acknowledgements, data availability and governance statements, including sections after the bibliography. Include organisations explicitly identified as contributors to the underlying resource, not funders solely of the current analysis or an individual author.
+- Preserve the explicit institution, department, role and contact details at the appropriate level. A resource name is not automatically an institution, and journal publication does not establish a resource publisher.
 
 organisations_involved
 - Output one row per explicitly named contributing organisation/agent.
@@ -1734,12 +1745,12 @@ organisations_involved
 - is_lead_organisation: true/false only if explicit; otherwise null.
 
 publisher
-- Only if explicitly stated.
-- Must equal an organisations_involved.id.
+- Only if explicitly identified as the publisher of the underlying resource, not the journal/article publisher.
+- Must equal an organisations_involved.id. If supported but not already listed, include that organisation with its source-supported details.
 
 creator
-- Only organisations explicitly stated as creator/developer/maintainer.
-- Each item must equal an organisations_involved.id.
+- Only organisations explicitly stated as creator/developer/maintainer of the underlying resource, not the authors or funders solely of the present article.
+- Each item must equal an organisations_involved.id. Include any explicitly supported missing creator organisation first.
 """
 
 
@@ -1801,7 +1812,8 @@ people_involved
   over generic publication authorship statements.
 
 contact point
-- Fill only when the PDF explicitly marks a primary contact/corresponding person.
+- Fill only when the PDF explicitly marks a primary contact/corresponding person for the underlying resource or access to its data. A corresponding author for the article alone is not sufficient.
+- Check the data availability and resource contact statements. Preserve any explicitly named alternative resource contacts as people_involved; an unnamed management-team mailbox is not a named person.
 - Values must match a person in people_involved.
 - Otherwise set all contact_point_* fields to null.
 """
