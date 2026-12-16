@@ -1,159 +1,137 @@
-# Running `paper-extracting` on Vaxtron
+# Running paper-extracting on Vaxtron
 
-This guide describes how to run the cohort metadata extraction pipeline on the **UMCG Vaxtron HPC cluster** with an existing configured runtime. For the earlier Nibbler workflow, see the [main README](../readme.md).
+This guide covers the Vaxtron-specific runtime preparation and execution of the schema-aware Gemma cohort metadata extraction pipeline. See the [main README](../readme.md) for the pinned development checkpoint, explicit EMX2 validation profile, output checks, provenance and general troubleshooting.
 
-## Prerequisites
+The instructions describe the code at the validated development checkpoint `73072980808694c7d831d98ca5661159ff388b3b`. They are based on inspected scripts, not a newly completed Vaxtron deployment test. Confirm the current infrastructure's authorized access, modules, partition, GPU allocation and storage before submitting jobs.
 
-- Authorized Vaxtron access, project storage and permission to submit GPU jobs.
-- A repository checkout containing `run_vaxtron_cohort.sbatch` and `src/run_vaxtron_cohort.sh`.
-- A prepared `.venv.cluster/` and `.runtime/` with the compiled `llama-server`, the Gemma GGUF model, and the GLM-OCR model and projector.
-- A scientific PDF that you are permitted to process.
+## Vaxtron settings
 
-The steps below use a **prepared runtime**. See [Runtime setup](#runtime-setup) if you are starting from a new checkout.
-
-## Run an extraction
-
-### 1. Connect and open the repository
-
-On your **local computer**, use the SSH alias configured for your Vaxtron account:
-
-```bash
-ssh YOUR_CONFIGURED_VAXTRON_ALIAS
-```
-
-On **Vaxtron**, navigate to your repository checkout:
-
-```bash
-cd /path/to/paper-extracting
-pwd
-git rev-parse --short HEAD
-```
-
-Replace the example alias and path with your own settings.
-
-### 2. Check the runtime
-
-From the repository root, verify that the necessary files are present:
-
-```bash
-for file in \
-  .venv.cluster/bin/python \
-  .runtime/llama.cpp/build/bin/llama-server \
-  .runtime/GGUF/gemma-4-31B-it-Q4_K_M.gguf \
-  .runtime/GGUF/GLM-OCR/GLM-OCR-Q8_0.gguf \
-  .runtime/GGUF/GLM-OCR/mmproj-GLM-OCR-Q8_0.gguf \
-  config.cohort.toml \
-  prompts/prompts_cohort.toml \
-  run_vaxtron_cohort.sbatch \
-  src/run_vaxtron_cohort.sh; do
-  if [ -s "$file" ]; then
-    printf 'OK: %s\n' "$file"
-  else
-    printf 'MISSING: %s\n' "$file"
-  fi
-done
-```
-
-The Python and `llama-server` binaries must also be executable. Resolve any missing prerequisites before submitting a job.
-
-### 3. Choose the PDF and output filename
-
-On **Vaxtron**, select the input paper and a distinct output filename:
-
-```bash
-PDF="data/oncolifes.pdf"
-OUTPUT="oncolifes_$(date -u +%Y%m%dT%H%M%SZ).xlsx"
-ls -lh "$PDF"
-printf 'Output: %s\n' "$OUTPUT"
-```
-
-Replace the example PDF with your own authorized input. Confirm that `ls` finds the file before continuing.
-
-### 4. Submit the Slurm job
-
-From the repository root, using the same terminal session:
-
-```bash
-SYNC_OUTPUT_ENABLE=0 COHORT_PROMPT_SCHEMA_PUSH_GIT=0 \
-  sbatch --export=ALL run_vaxtron_cohort.sbatch \
-  -p all --pdfs "$PDF" -o "$OUTPUT"
-```
-
-Record the job ID printed by Slurm. Here, `-p all` is an **argument to the extraction program**, not a Slurm partition flag. Resource requests are defined in `run_vaxtron_cohort.sbatch` and may need to be adapted to your approved allocation.
-
-The command disables automatic output transfer and prompt-schema Git pushes for this job. Always specify the intended input and output: the batch script otherwise starts a default extraction.
-
-### 5. Monitor the job
-
-On **Vaxtron**, substitute your actual Slurm job ID:
-
-```bash
-JOB_ID=123456
-squeue -j "$JOB_ID"
-sacct -j "$JOB_ID" --format=JobID,JobName,State,ExitCode,Elapsed
-```
-
-Inspect the wrapper logs in the submission directory:
-
-```bash
-tail -n 80 "cohort_extract-${JOB_ID}.out"
-tail -n 80 "cohort_extract-${JOB_ID}.err"
-```
-
-Detailed model, OCR and extraction logs are normally saved in `logs/runs/<job_id>/`, unless `RUN_ID` or `RUN_DIR` was overridden. A job can disappear from `squeue` once it finishes; use `sacct` to check its final state.
-
-### 6. Inspect the output
-
-On **Vaxtron**, locate the workbook (using the output name from Step 3):
-
-```bash
-ls -lh "$OUTPUT"
-```
-
-Review the generated metadata against the source publication and the relevant MOLGENIS schema, including participant counts, ontology terms and references. A successful Slurm job does not establish scientific correctness.
-
-### 7. Retrieve the workbook
-
-On your **local computer**, transfer the reviewed file using your configured SSH alias:
-
-```bash
-rsync -avhP \
-  YOUR_CONFIGURED_VAXTRON_ALIAS:/path/to/paper-extracting/OUTPUT_FILE.xlsx \
-  ./
-```
-
-Replace the remote path and filename with your actual output. Transfer and store only materials you are authorized to use outside the cluster.
-
-## Pipeline and configuration
-
-The Vaxtron runner checks the input PDFs and uses **GLM-OCR** when ordinary PDF text extraction is insufficient. In prefetch mode, it saves OCR text and stops the OCR server before launching two local **Gemma 4 31B** inference servers. It then prepares the load balancer and metadata configuration and runs `src/main_cohort.py` to produce a MOLGENIS-oriented Excel workbook.
-
-| Component | Configuration in the inspected scripts |
+| Component | Setting in source |
 | --- | --- |
+| SSH alias used by the project author | `foyer+vaxtron` (local SSH configuration) |
+| Extraction entrypoint | `run_vaxtron_cohort.sbatch` |
+| Runtime wrapper | `src/run_vaxtron_cohort.sh` |
+| Extraction partition | `gpu_xe7745` |
+| GPUs requested | `gpu:rtx6000:2` |
+| Extraction resources | 1 node, 1 task, 4 CPUs, 64 GB host RAM, 1 hour |
 | Python module | `Python/3.10.4-GCCcore-11.3.0` |
+| GCCcore module | `GCCcore/11.3.0` |
 | CUDA module | `CUDA/13.3.1` |
-| llama.cpp | Commit `e21cdc11a0461d8b0cbd28cc356d993bf6be7282` |
+| Setup CUDA root default | `/apps/software/CUDA/13.3.1` |
+| CUDA build architecture | `120` |
+| Setup seed directory default | `/groups/umcg-gcc/tmp04/users/$USER` |
 | Main model | `gemma-4-31B-it-Q4_K_M.gguf` |
-| Gemma revision | `31311383e7f05e21e39dc69b39285be9cdeb1257` |
-| OCR | `GLM-OCR-Q8_0.gguf` and matching `mmproj` |
-| OCR revision | `65a42de1148dbed2297e922b5dbc7d9b70c36578` |
-| Python dependencies | `requirements.lock` |
-| Slurm resources | 1 node, 2 GPUs (`gpu:rtx6000:2`), 4 CPUs, 64 GB RAM, 1 hour |
-| Metadata profile | `UMCGCohortsStaging` |
-| EMX2 source default | `molgenis/molgenis-emx2` at ref `main` |
+| OCR model/projector | `GLM-OCR-Q8_0.gguf`, `mmproj-GLM-OCR-Q8_0.gguf` |
+| llama.cpp configured revision | `e21cdc11a0461d8b0cbd28cc356d993bf6be7282` |
 
-These are **script settings**, not a guarantee of current cluster availability. The EMX2 profile selects metadata tables and columns; it is not a database connection. Because the default EMX2 ref `main` can change, preserve the actual schema revision and snapshot when comparing research results.
+GPU resource names are scheduler labels, not a substitute for inspecting the actual device. Do not reuse the Nibbler CUDA build (CUDA 12.2.0; architectures 86/89) without checking compatibility.
 
-## Runtime setup
+## 1. Obtain the approved source
 
-The extraction steps assume a working `.runtime/` and `.venv.cluster/`. The Vaxtron setup scripts can clone or update `llama.cpp`, build CUDA support, download large pinned models and install Python dependencies. They can also change existing runtime files. Review the scripts and your institution's HPC guidance before using them to prepare a new environment.
+From your local computer, the project author's Vaxtron connection command is:
 
-In particular, `setup_vaxtron_models.sbatch` expects `llama-server` to have been built already; it is **not** a complete fresh-install procedure by itself.
+```bash
+ssh foyer+vaxtron
+```
 
-## Run records and troubleshooting
+This alias relies on local SSH configuration and authorized cluster access. Use your own approved equivalent if your alias differs. The Nibbler alias `tunnel+nibbler` connects to a different cluster; do not use it for the Vaxtron workflow. After connecting, select your authorized storage; the setup seed defaults to `/groups/umcg-gcc/tmp04/users/$USER`, but this is not guaranteed to be your checkout location. Follow [Obtain the exact implementation](../readme.md#2-obtain-the-exact-implementation) in the main README, or use an existing verified checkout of that revision.
 
-For scientific reproducibility, retain the project commit, input paper/version, model and EMX2 schema revisions, effective configuration and prompts, job logs and human validation notes. Keep inputs and outputs in approved storage.
+Stay in the repository root for subsequent commands. Do not use the original MOLGENIS checkout or the fork’s earlier `main` as a substitute for the validated development commit. When reusing an existing runtime, keep the original installation unchanged and use the explicit paths and dependency checks in the main README.
 
-If a run fails, check the Slurm `.out`/`.err` files and `logs/runs/<job_id>/logs/`. If metadata looks incorrect or incomplete, check the original PDF, saved OCR text and schema inputs.
+## 2. Choose the appropriate setup route
 
-Do not commit private PDFs, model weights, virtual environments, run outputs, logs, tokens or credentials to this public repository. The inference services are intended for HPC job use, not public network access.
+### A. Existing complete runtime
+
+Check the Python interpreter, executable and all model files as described in the [runtime verification](../readme.md#3-verify-the-prepared-runtime).
+
+If the runtime is complete and verified, it is not necessary to rebuild or reinstall everything before each run. Use the actual verified runtime paths when submitting the extraction.
+
+### B. New runtime (llama-server does not exist)
+
+The Vaxtron CPU setup job does not build llama.cpp. To prepare a fresh runtime, use `setup_vaxtron_runtime.sh` with `BUILD_LLAMA=1` in an approved compute session.
+
+First request an authorized compute allocation. This is an example consistent with the Vaxtron GPU resource labels in the extraction wrapper; confirm the permitted setup walltime and partition before using it:
+
+```bash
+srun --partition=gpu_xe7745 --nodes=1 --ntasks=1 \
+  --cpus-per-task=4 --mem=64G --gres=gpu:rtx6000:2 \
+  --time=04:00:00 --pty bash -i
+```
+
+Inside the allocated compute session, from the repository root:
+
+```bash
+module purge
+module load GCCcore/11.3.0
+module load CUDA/13.3.1
+module load Python/3.10.4-GCCcore-11.3.0
+module avail CMake
+```
+
+Load the CMake module approved for the current Vaxtron compiler/CUDA stack if `cmake` is not already available. The fresh-build script requires CMake but does not itself specify a Vaxtron CMake module version. Verify rather than substituting the Nibbler module name.
+
+```bash
+command -v cmake
+command -v python3
+command -v nvcc
+cmake --version
+nvcc --version
+nvidia-smi
+```
+
+Resolve missing prerequisites first. The default CUDA root is set by the setup script; if the approved toolkit is installed elsewhere, explicitly set `CUDA_HOME` to that toolkit root after confirming it matches the loaded module.
+
+Build and provision the runtime:
+
+```bash
+BUILD_LLAMA=1 \
+BUILD_JOBS="${SLURM_CPUS_PER_TASK:-4}" \
+bash setup_vaxtron_runtime.sh
+```
+
+This checks out the pinned llama.cpp revision, builds with CUDA architecture 120, fetches or reuses checksum-verified Gemma and GLM-OCR artifacts, and installs the Python environment. It needs approved network access or verified local seeds. It may update existing files; use a fresh runtime for a new build rather than a protected historical environment.
+
+Verify the full runtime once setup has completed. Leave the interactive allocation when setup work is finished.
+
+### C. Existing llama-server; models or dependencies need installation/refresh
+
+If the default executable already exists and is compatible with the intended pinned build:
+
+```bash
+test -x .runtime/llama.cpp/build/bin/llama-server &&
+  sbatch --export=ALL setup_vaxtron_models.sbatch
+```
+
+The batch script requests partition `cpu_r6625`, 1 node, 1 task, 4 CPUs, 16 GB host RAM and 4 hours. It requires the default executable path, loads the Python module, forces `BUILD_LLAMA=0` and calls `setup_vaxtron_runtime.sh`. Its logs are `vaxtron_setup-<jobid>.out` and `vaxtron_setup-<jobid>.err`.
+
+This refresh can change source checkout/model files and dependencies without rebuilding the executable. Verify the actual build, model hashes and dependency versions afterwards; do not assume checkout revision and binary identity are equivalent. With a custom runtime root, use the setup shell script within a suitable approved allocation instead of assuming the CPU batch script's fixed executable check supports the override.
+
+## 3. Submit an extraction
+
+From the repository root, follow the main README's [input and explicit run profile](../readme.md#4-select-the-input-and-run-profile). In particular, keep the EMX2 source revision pinned and enable `COHORT_STRICT_EMX2_IMPORT=1` for staging candidates.
+
+Submit using **Vaxtron's** launcher in the same shell:
+
+```bash
+test -r "$PDF" && test ! -e "$OUTPUT" &&
+  sbatch --parsable --export=ALL run_vaxtron_cohort.sbatch \
+    -p all --pdfs "$PDF" -o "$OUTPUT"
+```
+
+The default OCR path uses the same repository-local llama-server binary unless `OCR_VLM_LLAMA_BIN` is set. Verify real OCR support with an authorized weak/scanned development PDF, in addition to an ordinary text-based PDF smoke test.
+
+## 4. Monitor, validate and retrieve
+
+Use the actual job ID with the [monitoring commands](../readme.md#6-monitor-the-job). Check Slurm completion, the issue report and the original generated workbook as described in [Output and validation](../readme.md#output-and-validation). Retrieve approved files using the [transfer instructions](../readme.md#7-review-and-retrieve-the-result) and your Vaxtron SSH alias.
+
+A nonzero exit status, unresolved import-contract failure, wrong model/schema revision or missing required result is not a staging-ready export. Preserve diagnostics and seek a controlled correction.
+
+## Source references
+
+The source of the selected commit is the authority for scheduler and runtime defaults: [extraction batch wrapper](https://github.com/sudeboler/paper-extracting/blob/73072980808694c7d831d98ca5661159ff388b3b/run_vaxtron_cohort.sbatch), [runtime script](https://github.com/sudeboler/paper-extracting/blob/73072980808694c7d831d98ca5661159ff388b3b/src/run_vaxtron_cohort.sh), [setup shell script](https://github.com/sudeboler/paper-extracting/blob/73072980808694c7d831d98ca5661159ff388b3b/setup_vaxtron_runtime.sh) and [CPU model refresh wrapper](https://github.com/sudeboler/paper-extracting/blob/73072980808694c7d831d98ca5661159ff388b3b/setup_vaxtron_models.sbatch). The original MOLGENIS repository's Nibbler documentation is not a Vaxtron installation guide.
+
+## Operational acceptance
+
+Before enabling an automated EMX2 integration on Vaxtron, verify a fresh end-to-end run with the pinned code and intended model/configuration, check a weak-PDF OCR path, and confirm the candidate can be reviewed/imported into the intended staging data model. Preserve the original workbook and run provenance. Use only approved cluster networking and service identities; the Vaxtron load balancer and model servers bind to loopback in the inspected runner.
+
+Consult [Testing and reproducibility](../readme.md#testing-and-reproducibility) and [EMX2 integration](../readme.md#emx2-integration) for research and deployment acceptance requirements.
